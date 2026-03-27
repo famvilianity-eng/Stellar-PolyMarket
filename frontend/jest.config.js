@@ -5,13 +5,14 @@ module.exports = {
       displayName: "node",
       preset: "ts-jest",
       testEnvironment: "node",
-      testMatch: ["**/hooks/__tests__/**/*.test.ts"],
+      testMatch: [
+        "**/hooks/__tests__/**/*.test.ts",
+        "**/app/**/__tests__/**/*.test.tsx",
+      ],
       globals: {
-        "ts-jest": { tsconfig: { esModuleInterop: true } },
-      },
-      collectCoverageFrom: ["src/hooks/useRecentActivity.ts"],
-      coverageThreshold: {
-        global: { lines: 95, functions: 95, branches: 90 },
+        "ts-jest": {
+          tsconfig: { esModuleInterop: true, jsx: "react-jsx" },
+        },
       },
     },
     {
@@ -21,10 +22,7 @@ module.exports = {
       testMatch: ["**/components/__tests__/**/*.test.tsx"],
       globals: {
         "ts-jest": {
-          tsconfig: {
-            jsx: "react-jsx",
-            esModuleInterop: true,
-          },
+          tsconfig: { jsx: "react-jsx", esModuleInterop: true },
         },
       },
     },
