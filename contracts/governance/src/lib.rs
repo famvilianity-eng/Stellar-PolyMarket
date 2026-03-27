@@ -36,6 +36,9 @@ pub enum DataKey {
     DelegatedPower(Address),
     /// Next proposal id counter — Instance storage
     NextId,
+    /// Minimum STELLA token balance required for any governance action — Instance storage.
+    /// i128 with 7-decimal precision (1 STELLA = 1_0000000).
+    MinGovernanceStake,
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -83,7 +86,35 @@ impl Governance {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::NextId, &0u64);
+        // Default minimum stake: 0 (open governance until admin configures it)
+        env.storage()
+            .instance()
+            .set(&DataKey::MinGovernanceStake, &0i128);
         env.storage().instance().extend_ttl(TTL_MIN, TTL_MAX);
+    }
+
+    // ── Stake threshold (Sybil resistance) ───────────────────────────────────
+
+    /// Update the minimum STELLA token stake required for any governance action.
+    /// SuperAdmin only. Uses i128 with 7-decimal precision.
+    pub fn set_min_governance_stake(env: Env, caller: Address, min_stake: i128) {
+        caller.require_auth();
+        Self::require_admin(&env, &caller);
+        assert!(min_stake >= 0, "min_stake must be non-negative");
+        env.storage()
+            .instance()
+            .set(&DataKey::MinGovernanceStake, &min_stake);
+        env.storage().instance().extend_ttl(TTL_MIN, TTL_MAX);
+        env.events()
+            .publish((symbol_short!("StakeCfg"),), (caller, min_stake));
+    }
+
+    /// Read the current minimum governance stake threshold.
+    pub fn get_min_governance_stake(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinGovernanceStake)
+            .unwrap_or(0)
     }
 
     // ── Proposal lifecycle ────────────────────────────────────────────────────
@@ -93,6 +124,7 @@ impl Governance {
     pub fn create_proposal(env: Env, caller: Address, deadline: u64) -> u64 {
         caller.require_auth();
         Self::require_admin(&env, &caller);
+        Self::require_stake(&env, &caller);
         assert!(
             deadline > env.ledger().timestamp(),
             "deadline must be in the future"
@@ -140,6 +172,7 @@ impl Governance {
     /// - If `to` has already delegated to `caller`, that is circular → panic
     pub fn delegate(env: Env, caller: Address, to: Address) {
         caller.require_auth();
+        Self::require_stake(&env, &caller);
 
         assert!(caller != to, "cannot delegate to yourself");
 
@@ -196,6 +229,7 @@ impl Governance {
     /// Remove the caller's delegation, reclaiming their own voting power.
     pub fn undelegate(env: Env, caller: Address) {
         caller.require_auth();
+        Self::require_stake(&env, &caller);
         let to: Address = env
             .storage()
             .persistent()
@@ -247,6 +281,7 @@ impl Governance {
     /// tracked in the DelegatedPower key.
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
+        Self::require_stake(&env, &voter);
 
         // Voters who have delegated cannot vote directly
         assert!(
@@ -397,6 +432,21 @@ impl Governance {
     fn require_admin(env: &Env, caller: &Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(*caller == admin, "admin only");
+    }
+
+    /// Panics if `caller`'s STELLA token balance is below `MinGovernanceStake`.
+    fn require_stake(env: &Env, caller: &Address) {
+        let min_stake: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinGovernanceStake)
+            .unwrap_or(0);
+        if min_stake == 0 {
+            return;
+        }
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let balance: i128 = token::Client::new(env, &token).balance(caller);
+        assert!(balance >= min_stake, "insufficient stake for governance");
     }
 
     fn get_delegate_raw(env: &Env, addr: &Address) -> Option<Address> {
@@ -817,5 +867,91 @@ mod tests {
         // After undelegating, delegator can vote directly
         client.vote(&delegator, &pid, &true);
         assert_eq!(client.get_proposal(&pid).yes_votes, 400_0000000);
+    }
+
+    // ── stake threshold (sybil resistance) ───────────────────────────────────
+
+    #[test]
+    fn test_set_min_governance_stake_by_admin() {
+        let (_, client, admin, _) = setup();
+        client.set_min_governance_stake(&admin, &100_0000000);
+        assert_eq!(client.get_min_governance_stake(), 100_0000000);
+    }
+
+    #[test]
+    #[should_panic(expected = "admin only")]
+    fn test_set_min_governance_stake_non_admin_panics() {
+        let (env, client, _, _) = setup();
+        let rando = Address::generate(&env);
+        client.set_min_governance_stake(&rando, &100_0000000);
+    }
+
+    #[test]
+    fn test_vote_passes_when_balance_meets_threshold() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(Governance, ());
+        let client = GovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let voter = Address::generate(&env);
+        // voter has exactly the threshold
+        let token = make_token(&env, &[(&voter, 100_0000000), (&admin, 100_0000000)]);
+        client.initialize(&admin, &token);
+        client.set_min_governance_stake(&admin, &100_0000000);
+
+        let pid = client.create_proposal(&admin, &(env.ledger().timestamp() + 100));
+        client.vote(&voter, &pid, &true);
+        assert_eq!(client.get_proposal(&pid).yes_votes, 100_0000000);
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient stake for governance")]
+    fn test_vote_rejected_when_balance_below_threshold() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(Governance, ());
+        let client = GovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let voter = Address::generate(&env);
+        // voter has 50, threshold is 100
+        let token = make_token(&env, &[(&voter, 50_0000000), (&admin, 100_0000000)]);
+        client.initialize(&admin, &token);
+        client.set_min_governance_stake(&admin, &100_0000000);
+
+        let pid = client.create_proposal(&admin, &(env.ledger().timestamp() + 100));
+        client.vote(&voter, &pid, &true);
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient stake for governance")]
+    fn test_delegate_rejected_when_balance_below_threshold() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(Governance, ());
+        let client = GovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let low_staker = Address::generate(&env);
+        let target = Address::generate(&env);
+        let token = make_token(&env, &[(&low_staker, 10_0000000), (&admin, 100_0000000)]);
+        client.initialize(&admin, &token);
+        client.set_min_governance_stake(&admin, &100_0000000);
+        client.delegate(&low_staker, &target);
+    }
+
+    #[test]
+    fn test_zero_threshold_allows_all() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(Governance, ());
+        let client = GovernanceClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let voter = Address::generate(&env);
+        // voter has 1 token, threshold is 0 (default)
+        let token = make_token(&env, &[(&voter, 1_0000000)]);
+        client.initialize(&admin, &token);
+        // threshold is 0 by default — no stake check
+        let pid = client.create_proposal(&admin, &(env.ledger().timestamp() + 100));
+        client.vote(&voter, &pid, &true);
+        assert_eq!(client.get_proposal(&pid).yes_votes, 1_0000000);
     }
 }
